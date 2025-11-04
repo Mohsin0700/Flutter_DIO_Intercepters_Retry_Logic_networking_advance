@@ -41,46 +41,75 @@ class _HomepageState extends State<Homepage> {
   List<dynamic> tasks = [];
 
   Future<List<dynamic>> getData() async {
+    setState(() => _isLoading = true);
+
+    const int maxTries = 3;
+    int attempt = 0;
+
+    while (attempt < maxTries) {
+      attempt++;
+      print('Trying Attempt: $attempt');
+
+      try {
+        final response = await _dio.get(url);
+
+        // parse response
+        if (response.data is String) {
+          tasks = jsonDecode(response.data) as List<dynamic>;
+        } else if (response.data is List) {
+          tasks = List<dynamic>.from(response.data);
+        } else if (response.data is Map) {
+          tasks = [response.data];
+        } else {
+          tasks = [];
+        }
+
+        // success — reset loading and return
+        setState(() => _isLoading = false);
+        return tasks;
+      } catch (e) {
+        print('Attempt $attempt failed: $e');
+        // if we still have more attempts left, wait (exponential backoff)
+        if (attempt < maxTries) {
+          final delaySeconds = 1 * attempt; // 1s, 2s, ...
+          await Future.delayed(Duration(seconds: delaySeconds));
+          continue; // next attempt
+        } else {
+          // no attempts left -> break and return empty list below
+          print('All $maxTries attempts failed.');
+        }
+      }
+    }
+
+    // loop finished without success -> ensure loading reset and return empty list
+    setState(() => _isLoading = false);
+    return [];
+  }
+
+  Future<bool> postData() async {
     _isLoading = true;
     setState(() {});
     try {
-      final response = await _dio.get(url);
-
-      // if data already a List, use it. If it's a String, decode.
-      if (response.data is String) {
-        tasks = jsonDecode(response.data) as List<dynamic>;
-      } else if (response.data is List) {
-        tasks = List<dynamic>.from(response.data);
-      } else if (response.data is Map) {
-        // sometimes API returns single object
-        tasks = [response.data];
-      } else {
-        tasks = [];
-      }
-
-      _isLoading = false;
-      setState(() {});
-      return tasks;
-    } catch (e, st) {
-      _isLoading = false;
-      print('Failed to fetch Data ::::::::::::::::: $e');
-      print(st);
-      setState(() {});
-      return [];
-    }
-  }
-
-  Future<void> postData() async {
-    try {
       final res = await _dio.post(url, data: {'task': taskController.text});
-      if (res.statusCode! >= 200 && res.statusCode! <= 300) {
+      final sc = res.statusCode ?? 0;
+      if (sc >= 200 && sc < 300) {
         _isLoading = false;
+        setState(() {});
+
         taskController.clear();
         _successDialog(message: 'Task added successfully');
+        await getData();
+        return true;
       }
-    } catch (e) {
+    } on DioException catch (e) {
       print('Failed to add task ::::::::::::::::: $e');
+      setState(() {});
+      return false;
+    } finally {
+      _isLoading = false;
+      setState(() {});
     }
+    return false;
   }
 
   _showAddTaskDialog() {
@@ -96,10 +125,12 @@ class _HomepageState extends State<Homepage> {
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
                 ElevatedButton(
-                  onPressed: () {
-                    postData();
-                    Navigator.pop(context);
-                  },
+                  onPressed: _isLoading
+                      ? null
+                      : () async {
+                          final ok = await postData();
+                          if (ok == true) Navigator.pop(context);
+                        },
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.greenAccent,
                     foregroundColor: Colors.black,
@@ -145,6 +176,35 @@ class _HomepageState extends State<Homepage> {
   @override
   void initState() {
     super.initState();
+    _dio.interceptors.clear();
+
+    _dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) {
+          final full = options.uri.toString();
+          print('REQUEST => $full');
+          return handler.next(options);
+        },
+        onError: (DioException error, handler) {
+          print(
+            'ERROR[${error.response?.statusCode}] => PATH: ${error.requestOptions.path}',
+          );
+          return handler.next(error);
+        },
+        onResponse: (response, handler) {
+          print(
+            'RESPONSE[${response.statusCode}] => PATH: ${response.requestOptions.path}',
+          );
+          return handler.next(response);
+        },
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    taskController.dispose();
+    super.dispose();
   }
 
   @override
